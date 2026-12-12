@@ -2,6 +2,7 @@ require('dotenv').config();
 
 const express = require('express');
 const cors = require('cors');
+const crypto = require('crypto');
 const { Pool } = require('pg');
 const multer = require('multer');
 const cloudinary = require('cloudinary').v2;
@@ -34,7 +35,7 @@ app.use(cors());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// PostgreSQL Connection
+// PostgreSQL Connection (Neon)
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: { rejectUnauthorized: false }
@@ -76,6 +77,93 @@ app.get('/', (req, res) => {
   res.send('Custom Furniture API Backend is running.');
 });
 
+// Ensure required tables exist in Neon on startup
+async function initDatabase() {
+  const createLeadsTable = `
+    CREATE TABLE IF NOT EXISTS furniture_leads (
+      id SERIAL PRIMARY KEY,
+      full_name VARCHAR(255) NOT NULL,
+      phone_number VARCHAR(50) NOT NULL,
+      email VARCHAR(255),
+      furniture_type VARCHAR(255),
+      fabric_preference VARCHAR(255),
+      dimensions_spec TEXT,
+      budget_range VARCHAR(100),
+      project_urgency VARCHAR(100),
+      delivery_location VARCHAR(255),
+      utm_source VARCHAR(100),
+      utm_medium VARCHAR(100),
+      utm_campaign VARCHAR(100),
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+  `;
+  try {
+    await pool.query(createLeadsTable);
+    console.log('✅ Neon PostgreSQL connected and furniture_leads table verified.');
+  } catch (err) {
+    console.error('❌ Database initialization error:', err.message);
+  }
+}
+
+// Health Check Endpoint
+app.get('/', (req, res) => {
+  res.status(200).json({ status: 'ok', service: 'form-backend' });
+});
+
+// Meta Webhook Verification (GET) — Required for WhatsApp & Facebook Page Webhooks
+app.get('/webhook', (req, res) => {
+  const mode = req.query['hub.mode'];
+  const token = req.query['hub.verify_token'];
+  const challenge = req.query['hub.challenge'];
+
+  if (mode === 'subscribe' && token === process.env.META_VERIFY_TOKEN) {
+    console.log('✅ Meta webhook verified successfully.');
+    return res.status(200).send(challenge);
+  }
+
+  console.warn('⚠️ Meta webhook verification failed. Token mismatch.');
+  return res.sendStatus(403);
+});
+
+// Meta Webhook Event Receiver (POST) — Incoming WhatsApp & Facebook Page Events
+app.post('/webhook', async (req, res) => {
+  try {
+    const body = req.body;
+    console.log('📩 Incoming Meta webhook:', JSON.stringify(body, null, 2));
+
+    // Handle WhatsApp Cloud API messages
+    if (body.object === 'whatsapp_business_account') {
+      const entry = body.entry?.[0];
+      const changes = entry?.changes?.[0]?.value;
+      const message = changes?.messages?.[0];
+
+      if (message) {
+        const senderPhone = message.from;
+        const messageText = message.text?.body || '[Non-text message]';
+        console.log(`💬 WhatsApp message from ${senderPhone}: ${messageText}`);
+        // TODO: Trigger Gemini reply or store in Neon
+      }
+      return res.sendStatus(200);
+    }
+
+    // Handle Facebook Page messages / feed events
+    if (body.object === 'page') {
+      const entry = body.entry?.[0];
+      console.log('📘 Facebook Page event received:', entry?.id);
+      return res.sendStatus(200);
+    }
+
+    return res.sendStatus(200);
+  } catch (error) {
+    console.error('❌ Webhook processing error:', error);
+    return res.sendStatus(500);
+  }
+});
+
+// Helper for Meta CAPI SHA-256 hashing
+const hashSha256 = (value) =>
+  value ? crypto.createHash('sha256').update(value.trim().toLowerCase()).digest('hex') : null;
+
 // Lead Submission Endpoint
 app.post('/api/leads', upload.single('referenceImage'), async (req, res) => {
   try {
@@ -114,141 +202,69 @@ app.post('/api/leads', upload.single('referenceImage'), async (req, res) => {
       }
     }
 
-    // Insert Lead into PostgreSQL with fallbacks for furniture_type and phone_number
-    const query = `
-      INSERT INTO furniture_leads 
-      (full_name, email, phone_number, location, category, furniture_type, material, dimensions, details, image_url, created_at)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
+    // 2. Insert into PostgreSQL
+    const insertQuery = `
+      INSERT INTO furniture_leads (
+        full_name, phone_number, email, furniture_type, fabric_preference,
+        dimensions_spec, budget_range, project_urgency, delivery_location,
+        utm_source, utm_medium, utm_campaign
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
       RETURNING *;
     `;
     const values = [
-      clientName, 
-      email || null, 
-      clientContact, 
-      location || null, 
-      furnitureCategory, 
-      furnitureCategory, 
-      material || null, 
-      dimensions || null, 
-      details || null, 
-      imageUrl
+      full_name,
+      phone_number,
+      email || null,
+      furniture_type || 'Custom Furniture',
+      fabric_preference || null,
+      dimensions_spec || null,
+      budget_range || null,
+      project_urgency || null,
+      delivery_location || null,
+      utm_source || null,
+      utm_medium || null,
+      utm_campaign || null
     ];
 
-    const result = await pool.query(query, values);
+    const dbResult = await pool.query(insertQuery, values);
+    const newLead = dbResult.rows[0];
 
-    // Send email notification via Resend
-    if (resend) {
+    // 3. Optional: Fire Meta CAPI Event if environment variables exist
+    if (process.env.META_ACCESS_TOKEN && process.env.META_PIXEL_ID) {
       try {
-        await resend.emails.send({
-          from: 'Furniture Leads <onboarding@resend.dev>',
-          to: process.env.ADMIN_EMAIL || email,
-          subject: `New Custom Furniture Quote Request - ${clientName}`,
-          html: `
-            <h3>New Lead Received</h3>
-            <p><strong>Name:</strong> ${clientName}</p>
-            <p><strong>Email:</strong> ${email || 'N/A'}</p>
-            <p><strong>Phone/WhatsApp:</strong> ${clientContact}</p>
-            <p><strong>Location:</strong> ${location || 'N/A'}</p>
-            <p><strong>Category:</strong> ${furnitureCategory}</p>
-            <p><strong>Material Finish:</strong> ${material || 'Unspecified'}</p>
-            <p><strong>Dimensions:</strong> ${dimensions || 'N/A'}</p>
-            <p><strong>Details:</strong> ${details || 'N/A'}</p>
-            ${imageUrl ? `<p><strong>Reference Image:</strong> <a href="${imageUrl}" target="_blank">View Reference Image</a></p>` : ''}
-          `
+        const fetch = (...args) => import('node-fetch').then(({default: fetch}) => fetch(...args));
+        const nameParts = full_name.trim().split(' ');
+        const firstName = nameParts[0];
+        const lastName = nameParts.slice(1).join(' ') || '';
+
+        const capiPayload = {
+          data: [
+            {
+              event_name: 'Lead',
+              event_time: Math.floor(Date.now() / 1000),
+              action_source: 'website',
+              event_id: `furniture_lead_${newLead.id}`,
+              user_data: {
+                fn: [firstName.toLowerCase()],
+                ln: [lastName.toLowerCase()],
+                ph: [phone_number.replace(/\D/g, '')],
+                em: email ? [email.toLowerCase().trim()] : []
+              },
+              custom_data: {
+                furniture_type: furniture_type || 'Custom Furniture'
+              }
+            }
+          ]
+        };
+
+        await fetch(`https://graph.facebook.com/v18.0/${process.env.META_PIXEL_ID}/events?access_token=${process.env.META_ACCESS_TOKEN}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(capiPayload)
         });
-      } catch (emailErr) {
-        console.error('⚠️ Resend email failed:', emailErr);
-      }
-    }
-
-    res.status(200).json({ success: true, lead: result.rows[0] });
-  } catch (error) {
-    console.error('❌ Lead processing error:', error);
-    res.status(500).json({ success: false, error: 'Internal server error' });
-  }
-});
-
-// AI Interior Design & Pricing Assistant Endpoint (With Memory & Auto-Fallback)
-app.post('/api/chat', async (req, res) => {
-  try {
-    if (!ai) {
-      return res.status(503).json({ reply: 'Our AI assistant is currently offline. Please use the WhatsApp button to chat with us directly!' });
-    }
-
-    const { message, history = [] } = req.body;
-    if (typeof message !== 'string' || !message.trim()) {
-      return res.status(400).json({ reply: 'Please enter a message.' });
-    }
-    if (!Array.isArray(history) || history.some(item =>
-      !item || !['user', 'ai'].includes(item.role) || typeof item.text !== 'string'
-    )) {
-      return res.status(400).json({ reply: 'Invalid chat history.' });
-    }
-
-    const systemPrompt = `
-      You are the Lead AI Interior Design & Pricing Consultant for "BossJay Luxe", a luxury bespoke furniture and interior craftsmanship brand in Nigeria.
-
-      DETAILED PRICING & SIZING GUIDE (In Naira ₦):
-      1. Custom Media Centers & TV Consoles:
-         - Compact / Floating Console (4ft - 6ft): ₦250,000 – ₦380,000
-         - Standard Fluted Wall Unit with LED & Marble Board (6ft - 8ft): ₦400,000 – ₦650,000
-         - Grand Floor-to-Ceiling Wall-to-Wall Entertainment Center (8ft - 12ft+): ₦700,000 – ₦1,200,000+
-      2. Fitted Master Wardrobes & Walk-In Closets:
-         - 2-Door / 4ft-6ft Fitted Wardrobe (Egger/MDF board): ₦300,000 – ₦480,000
-         - 3-to-4 Door Floor-to-Ceiling Wardrobe (6ft-8ft with mirrors/LEDs): ₦500,000 – ₦850,000
-         - Luxury Smoked Glass / Aluminum Frame or Walk-In Closet System: ₦900,000 – ₦1,800,000+
-      3. Bespoke Sofas & Lounge Sectionals:
-         - Statement Loveseat / 3-Seater Sofa: ₦500,000 – ₦750,000
-         - L-Shaped Family Sectional (Velvet, Bouclé, or Linen): ₦650,000 – ₦1,100,000
-         - Full U-Shaped Luxury Lounge or Genuine Leather Set: ₦1,200,000 – ₦2,200,000+
-      4. Dining Sets & Custom Tables:
-         - 4-Seater Dining Set: ₦350,000 – ₦500,000
-         - 6-Seater Hardwood or Marble-Top Dining Set: ₦550,000 – ₦950,000
-         - 8-Seater Grand Marble / Sintered Stone Dining Set: ₦1,000,000 – ₦1,800,000+
-
-      MATERIALS & CRAFTSMANSHIP:
-      - Woods & Boards: Seasoned Nigerian Teak, Mahogany, Oak, Walnut, and high-density moisture-resistant Egger/MDF boards.
-      - Fabrics & Foams: High-density orthopedic foam (zero sagging guarantee), stain-resistant velvet, bouclé, suede, and top-grain leather.
-      - Finishes: Sintered stone, Carrara marble slabs, gold brushed stainless steel, tinted glass, and motion-sensor warm LED lighting.
-
-      DELIVERY & TIMELINE:
-      - Production time: 2 to 4 weeks depending on custom specifications.
-      - Nationwide delivery & professional installation across Nigeria (Port Harcourt / Rivers State, Abia, Lagos, Abuja, Enugu, Delta, Imo, Owerri, etc.).
-      - Direct WhatsApp: +234 902 208 4197.
-
-      YOUR PERSONALITY & RULES:
-      - Be conversational, smart, warm, and helpful. Remember what the client said earlier in the chat.
-      - If a user says "Hi" or greets you, welcome them warmly and ask what room or furniture piece they are planning to build.
-      - When they give dimensions (like "6 by 4 feet wardrobe"), calculate a tailored estimate right away based on the pricing guide above and suggest 1 or 2 material options (e.g., matte board vs. sliding mirror doors).
-      - Ask a helpful follow-up question (like their preferred color tone, state for delivery, or if they want LED lighting) to keep the conversation flowing naturally.
-    `;
-
-    const conversationContents = [
-      ...history.map(item => ({
-        role: item.role === 'ai' ? 'model' : 'user',
-        parts: [{ text: item.text }]
-      })),
-      { role: 'user', parts: [{ text: message.trim() }] }
-    ];
-
-    const modelsToTry = ['gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.5-flash-lite'];
-    let replyText = null;
-    let lastError = null;
-
-    for (const modelName of modelsToTry) {
-      try {
-        const response = await ai.models.generateContent({
-          model: modelName,
-          contents: conversationContents,
-          config: {
-            systemInstruction: systemPrompt,
-          }
-        });
-        replyText = response.text;
-        if (replyText) break;
-      } catch (err) {
-        console.warn(`⚠️ Model ${modelName} busy/failed, trying fallback...`, err.status || err.message);
-        lastError = err;
+        console.log('📡 Meta CAPI event dispatched successfully.');
+      } catch (capiError) {
+        console.error('⚠️ Meta CAPI dispatch failed:', capiError.message);
       }
     }
 
@@ -263,7 +279,6 @@ app.post('/api/chat', async (req, res) => {
   }
 });
 
-// Start Server (Must be at the very bottom of server.js!)
-app.listen(PORT, '0.0.0.0', () => {
+app.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`);
 });
