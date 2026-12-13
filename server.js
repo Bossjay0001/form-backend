@@ -1,80 +1,20 @@
 require('dotenv').config();
-
 const express = require('express');
 const cors = require('cors');
 const crypto = require('crypto');
 const { Pool } = require('pg');
-const multer = require('multer');
-const cloudinary = require('cloudinary').v2;
-const { Resend } = require('resend');
-const { GoogleGenAI } = require('@google/genai');
-
-const ai = process.env.GEMINI_API_KEY ? new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY.trim() }) : null;
 
 const app = express();
 const PORT = process.env.PORT || 5000;
 
-// Multer memory storage
-const upload = multer({ storage: multer.memoryStorage() });
-
-// Cloudinary setup
-const hasCloudinary = process.env.CLOUDINARY_CLOUD_NAME && process.env.CLOUDINARY_API_KEY && process.env.CLOUDINARY_API_SECRET;
-if (hasCloudinary) {
-  cloudinary.config({
-    cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
-    api_key: process.env.CLOUDINARY_API_KEY,
-    api_secret: process.env.CLOUDINARY_API_SECRET
-  });
-}
-
-// Resend setup
-const resend = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
-
 // Middleware
 app.use(cors());
 app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
 
 // PostgreSQL Connection (Neon)
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: { rejectUnauthorized: false }
-});
-
-// Auto-migration: Ensure required columns exist and drop strict constraints
-async function initDatabase() {
-  try {
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS furniture_leads (
-        id SERIAL PRIMARY KEY,
-        full_name VARCHAR(255),
-        email VARCHAR(255),
-        created_at TIMESTAMP DEFAULT NOW()
-      );
-      ALTER TABLE furniture_leads ADD COLUMN IF NOT EXISTS phone_number VARCHAR(255);
-      ALTER TABLE furniture_leads ADD COLUMN IF NOT EXISTS phone VARCHAR(255);
-      ALTER TABLE furniture_leads ADD COLUMN IF NOT EXISTS location VARCHAR(255);
-      ALTER TABLE furniture_leads ADD COLUMN IF NOT EXISTS category VARCHAR(255);
-      ALTER TABLE furniture_leads ADD COLUMN IF NOT EXISTS furniture_type VARCHAR(255);
-      ALTER TABLE furniture_leads ADD COLUMN IF NOT EXISTS material VARCHAR(255);
-      ALTER TABLE furniture_leads ADD COLUMN IF NOT EXISTS dimensions TEXT;
-      ALTER TABLE furniture_leads ADD COLUMN IF NOT EXISTS details TEXT;
-      ALTER TABLE furniture_leads ADD COLUMN IF NOT EXISTS image_url TEXT;
-
-      -- Drop strict NOT NULL constraints on optional columns if present
-      ALTER TABLE furniture_leads ALTER COLUMN furniture_type DROP NOT NULL;
-      ALTER TABLE furniture_leads ALTER COLUMN phone_number DROP NOT NULL;
-    `);
-    console.log('✅ PostgreSQL schema verified and synced successfully.');
-  } catch (err) {
-    console.log('ℹ️ Database sync check finished.');
-  }
-}
-initDatabase();
-
-// Health Check
-app.get('/', (req, res) => {
-  res.send('Custom Furniture API Backend is running.');
 });
 
 // Ensure required tables exist in Neon on startup
@@ -165,44 +105,29 @@ const hashSha256 = (value) =>
   value ? crypto.createHash('sha256').update(value.trim().toLowerCase()).digest('hex') : null;
 
 // Lead Submission Endpoint
-app.post('/api/leads', upload.single('referenceImage'), async (req, res) => {
+app.post('/api/leads', async (req, res) => {
   try {
-    const { 
-      fullName, full_name,
-      email, 
-      phone, contact_info, phone_number,
-      location, 
-      category, furniture_type, furnitureType,
-      material, 
-      dimensions, 
-      details 
+    const {
+      full_name,
+      phone_number,
+      email,
+      furniture_type,
+      fabric_preference,
+      dimensions_spec,
+      budget_range,
+      project_urgency,
+      delivery_location,
+      utm_source,
+      utm_medium,
+      utm_campaign
     } = req.body;
 
-    const clientName = fullName || full_name || 'Anonymous';
-    const clientContact = phone || contact_info || phone_number || 'N/A';
-    const furnitureCategory = category || furniture_type || furnitureType || 'Custom Furniture';
-    let imageUrl = null;
-
-    // Image Upload to Cloudinary
-    if (req.file && hasCloudinary) {
-      try {
-        const uploadPromise = new Promise((resolve, reject) => {
-          const stream = cloudinary.uploader.upload_stream(
-            { folder: 'furniture_leads' },
-            (error, result) => {
-              if (error) reject(error);
-              else resolve(result.secure_url);
-            }
-          );
-          stream.end(req.file.buffer);
-        });
-        imageUrl = await uploadPromise;
-      } catch (uploadErr) {
-        console.error('⚠️ Cloudinary upload skipped/failed:', uploadErr);
-      }
+    // 1. Basic validation
+    if (!full_name || !phone_number) {
+      return res.status(400).json({ success: false, message: 'Name and phone number are required.' });
     }
 
-    // 2. Insert into PostgreSQL
+    // 2. Insert into Neon PostgreSQL
     const insertQuery = `
       INSERT INTO furniture_leads (
         full_name, phone_number, email, furniture_type, fabric_preference,
@@ -211,6 +136,7 @@ app.post('/api/leads', upload.single('referenceImage'), async (req, res) => {
       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
       RETURNING *;
     `;
+
     const values = [
       full_name,
       phone_number,
@@ -232,10 +158,10 @@ app.post('/api/leads', upload.single('referenceImage'), async (req, res) => {
     // 3. Optional: Fire Meta CAPI Event if environment variables exist
     if (process.env.META_ACCESS_TOKEN && process.env.META_PIXEL_ID) {
       try {
-        const fetch = (...args) => import('node-fetch').then(({default: fetch}) => fetch(...args));
         const nameParts = full_name.trim().split(' ');
         const firstName = nameParts[0];
         const lastName = nameParts.slice(1).join(' ') || '';
+        const cleanPhone = phone_number.replace(/\D/g, '');
 
         const capiPayload = {
           data: [
@@ -245,10 +171,10 @@ app.post('/api/leads', upload.single('referenceImage'), async (req, res) => {
               action_source: 'website',
               event_id: `furniture_lead_${newLead.id}`,
               user_data: {
-                fn: [firstName.toLowerCase()],
-                ln: [lastName.toLowerCase()],
-                ph: [phone_number.replace(/\D/g, '')],
-                em: email ? [email.toLowerCase().trim()] : []
+                fn: [hashSha256(firstName)],
+                ln: lastName ? [hashSha256(lastName)] : [],
+                ph: [hashSha256(cleanPhone)],
+                em: email ? [hashSha256(email)] : []
               },
               custom_data: {
                 furniture_type: furniture_type || 'Custom Furniture'
@@ -257,7 +183,7 @@ app.post('/api/leads', upload.single('referenceImage'), async (req, res) => {
           ]
         };
 
-        await fetch(`https://graph.facebook.com/v18.0/${process.env.META_PIXEL_ID}/events?access_token=${process.env.META_ACCESS_TOKEN}`, {
+        await fetch(`https://graph.facebook.com/v25.0/${process.env.META_PIXEL_ID}/events?access_token=${process.env.META_ACCESS_TOKEN}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(capiPayload)
@@ -268,17 +194,17 @@ app.post('/api/leads', upload.single('referenceImage'), async (req, res) => {
       }
     }
 
-    if (!replyText) {
-      throw lastError || new Error('All AI models busy');
-    }
+    console.log(`✅ Lead saved successfully! ID: ${newLead.id}`);
+    return res.status(201).json({ success: true, lead: newLead });
 
-    res.json({ reply: replyText });
   } catch (error) {
-    console.error('❌ AI Chat error:', error);
-    res.status(500).json({ reply: 'I am experiencing high traffic right now. Please try sending your message again in a few seconds, or tap the WhatsApp button!' });
+    console.error('❌ Server processing error:', error);
+    return res.status(500).json({ success: false, message: 'Internal server error' });
   }
 });
 
-app.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
+initDatabase().then(() => {
+  app.listen(PORT, () => {
+    console.log(`🚀 Server running on port ${PORT}`);
+  });
 });
